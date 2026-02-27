@@ -1,0 +1,119 @@
+name: CI — Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ---- Job 1: Unit tests (no DB needed) ----
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - run: npm install
+
+      - name: Run unit tests
+        run: node --test tests/unit.test.mjs
+
+  # ---- Job 2: Docker build check ----
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t mcp-server-test .
+
+  # ---- Job 3: Integration tests (with MySQL in Docker) ----
+  integration-tests:
+    runs-on: ubuntu-latest
+    needs: [unit-tests, docker-build]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Start services (MySQL + MCP server)
+        run: docker compose -f docker-compose.test.yml up -d --build
+
+      - name: Wait for MySQL to be ready
+        run: |
+          echo "Waiting for MySQL..."
+          for i in $(seq 1 30); do
+            if docker compose -f docker-compose.test.yml exec -T mysql mysqladmin ping -h localhost -ptestpass 2>/dev/null; then
+              echo "MySQL is ready!"
+              break
+            fi
+            echo "Attempt $i/30..."
+            sleep 2
+          done
+
+      - name: Seed test database
+        run: |
+          docker compose -f docker-compose.test.yml exec -T mysql \
+            mysql -uroot -ptestpass testdb < tests/seed.sql
+
+      - name: Wait for MCP server to be ready
+        run: |
+          echo "Waiting for MCP server..."
+          for i in $(seq 1 15); do
+            if curl -sf http://localhost:4001/sse --max-time 2 -o /dev/null 2>/dev/null; then
+              echo "MCP server is ready!"
+              break
+            fi
+            echo "Attempt $i/15..."
+            sleep 2
+          done
+
+      - name: Install test dependencies
+        run: npm install
+
+      - name: Run integration tests
+        run: node --test tests/integration.test.mjs
+        env:
+          MCP_URL: http://localhost:4001
+
+      - name: Show server logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.test.yml logs mcp-server
+
+      - name: Cleanup
+        if: always()
+        run: docker compose -f docker-compose.test.yml down -v
+
+  # ---- Job 4: Security checks ----
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify .env is not tracked
+        run: |
+          if git ls-files --error-unmatch .env 2>/dev/null; then
+            echo "ERROR: .env is tracked in git!"
+            exit 1
+          else
+            echo "OK: .env is not tracked"
+          fi
+
+      - name: Verify .gitignore contains .env
+        run: grep -q "\.env" .gitignore && echo "OK: .env in .gitignore" || (echo "FAIL: .env not in .gitignore" && exit 1)
+
+      - name: Check for hardcoded credentials in source
+        run: |
+          # Search for common credential patterns (excluding test files and config examples)
+          if grep -rn "password.*=.*['\"]" --include="*.js" --exclude-dir=tests --exclude-dir=node_modules | grep -v "process.env" | grep -v "||"; then
+            echo "WARNING: Possible hardcoded credentials found"
+            exit 1
+          else
+            echo "OK: No hardcoded credentials detected"
+          fi
